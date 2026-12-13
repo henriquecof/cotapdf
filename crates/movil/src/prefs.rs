@@ -49,6 +49,9 @@ pub struct ToolPrefs {
     pub lang: Option<visor_core::i18n::Lang>,
     /// Tema claro activado (por defecto, oscuro).
     pub light_theme: bool,
+    /// El dedo dibuja/borra con Lápiz, Marcador o Goma (sin este interruptor
+    /// solo funciona así con Cover; por omisión apagado).
+    pub finger_draw: bool,
 }
 
 impl Default for ToolPrefs {
@@ -74,6 +77,7 @@ impl Default for ToolPrefs {
             dock: Dock::Top,
             lang: None,
             light_theme: false,
+            finger_draw: false,
         }
     }
 }
@@ -199,6 +203,9 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
             "light_theme" => {
                 p.light_theme = matches!(v, "1" | "true" | "yes");
             }
+            "finger_draw" => {
+                p.finger_draw = matches!(v, "1" | "true" | "yes");
+            }
             _ => {}
         }
     }
@@ -232,6 +239,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
     };
     let lang_line = p.lang.map(|l| format!("lang={}\n", l.code())).unwrap_or_default();
     let light = if p.light_theme { "true" } else { "false" };
+    let finger = if p.finger_draw { "true" } else { "false" };
     let out = format!(
         "ink={ink}\n\
          pen_palette={}\n\
@@ -252,6 +260,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
          horizontal_swipe={horiz_swipe}\n\
          dock={dock}\n\
          light_theme={light}\n\
+         finger_draw={finger}\n\
          {lang_line}",
         fmt_pal(&p.pen_palette),
         fmt_pal(&p.hl_palette),

@@ -248,6 +248,8 @@ enum Button {
     ExtractBookmarks,
     /// Reconoce el texto (OCR) de la página actual.
     Ocr,
+    /// El dedo dibuja/borra con Lápiz, Marcador o Goma (sin stylus).
+    ToggleFingerDraw,
     /// Menú del botón flotante «+» de la biblioteca.
     Add,
     Tool(Ink),
@@ -619,8 +621,12 @@ pub struct Screen {
     eraser_width_idx: usize,
     text_size_idx: usize,
     stroke: Option<(Ink, Vec<(f64, f64)>)>,
-    /// Active single-finger touch ID when dragging a filled Cover rectangle without a stylus.
-    cover_finger: Option<u64>,
+    /// Active single-finger touch ID while finger-drawing (Pen, Highlighter, Eraser or Cover) without a stylus.
+    draw_finger: Option<u64>,
+    /// El dedo dibuja/borra con la herramienta activa (Lápiz, Marcador, Goma) en
+    /// vez de solo desplazar la página; Cover ya dibuja con el dedo sin este
+    /// interruptor. Apagado por omisión para no romper el desplazamiento normal.
+    finger_draw: bool,
     /// Caja de texto pendiente de confirmar desde el teclado nativo.
     pending_text: Option<PendingText>,
     /// Arrastre activo de una caja de texto existente.
@@ -822,7 +828,8 @@ impl Screen {
             eraser_width_idx: 1,
             text_size_idx: 1,
             stroke: None,
-            cover_finger: None,
+            draw_finger: None,
+            finger_draw: false,
             pending_text: None,
             text_drag: None,
             text_tap: None,
@@ -1281,6 +1288,7 @@ impl Screen {
         self.horizontal_swipe = p.horizontal_swipe;
         self.dock = p.dock;
         ui_tablet::set_light_theme(p.light_theme);
+        self.finger_draw = p.finger_draw;
         if let Some(lang) = p.lang {
             visor_core::i18n::set_in_memory(lang);
         }
@@ -1317,6 +1325,7 @@ impl Screen {
             dock: self.dock,
             lang: Some(visor_core::i18n::current()),
             light_theme: ui_tablet::is_light_theme(),
+            finger_draw: self.finger_draw,
         };
         prefs::save_prefs(dir, &p);
     }
@@ -4581,7 +4590,7 @@ impl Screen {
         let undo_m = 34.0 * s;
         let undo_pair_m = undo_m * 2.0 + 4.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (6.0 * tool_m + 5.0 * tool_gap) + div_m + undo_pair_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (6.0 * tool_m + 5.0 * tool_gap) + div_m + undo_pair_m + div_m + undo_m;
         if ink == Ink::Lasso {
             let extra = if paste_pill_main > 0.0 { div_m + paste_pill_main } else { 0.0 };
             let total_m = base_m + extra;
@@ -4993,6 +5002,28 @@ impl Screen {
         icon_redo(&mut cv, rx + rw * 0.5, ry + rh * 0.5, s, if can_redo { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.palette_buttons
             .push((Button::Redo, [rx as f64, ry as f64, (rx + rw) as f64, (ry + rh) as f64]));
+        cursor += undo_m;
+
+        // 5. Interruptor «el dedo dibuja» (Lápiz/Marcador/Goma; Cover ya funciona
+        // así sin esto). Útil en teléfonos sin lápiz óptico.
+        draw_div(&mut cv, cursor);
+        cursor += div_m;
+        let (fx, fy, fw, fh) = item_rect(cursor, undo_m, 36.0 * s);
+        fill_rrect(&mut cv, fx, fy, fw, fh, 10.0 * s, if self.finger_draw { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+        if self.finger_draw {
+            stroke_rrect(&mut cv, fx, fy, fw, fh, 10.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+        }
+        let (fcx, fcy) = (fx + fw * 0.5, fy + fh * 0.5);
+        let fc = if self.finger_draw { ACCENT } else { TEXT_PRIMARY() };
+        if self.finger_draw {
+            fill_circle(&mut cv, fcx, fcy, 7.0 * s, fc, 255);
+            draw_line(&mut cv, fcx - 3.2 * s, fcy, fcx - 0.6 * s, fcy + 2.6 * s, (1.6 * s).max(1.0), 0xFFFFFF, 255);
+            draw_line(&mut cv, fcx - 0.6 * s, fcy + 2.6 * s, fcx + 3.6 * s, fcy - 3.0 * s, (1.6 * s).max(1.0), 0xFFFFFF, 255);
+        } else {
+            stroke_circle(&mut cv, fcx, fcy, 7.0 * s, (1.4 * s).max(1.0), fc, 255);
+        }
+        self.palette_buttons
+            .push((Button::ToggleFingerDraw, [fx as f64, fy as f64, (fx + fw) as f64, (fy + fh) as f64]));
     }
 
     // ------------------------------------------------------------------
@@ -6761,32 +6792,54 @@ impl Screen {
             return (None, r);
         }
         let bar = self.bar_height();
-        // Single-finger drag for filled Cover rectangles (allows phone users without a stylus to place boxes).
-        if self.viewer.is_some() && self.ink == Ink::Cover {
+        // Single-finger drag draws/erases with the active tool (Pen, Highlighter,
+        // Eraser, Cover) directly — lets phone users without a stylus mark up the
+        // PDF with a finger instead of only panning/zooming. Cover always works
+        // this way; Pen/Highlighter/Eraser only do when `finger_draw` is on (it
+        // defaults to off so normal one-finger scrolling keeps working). A second
+        // finger joining (pinch-zoom) cancels the in-progress mark and falls
+        // through to the normal gesture recognizer below.
+        if self.viewer.is_some()
+            && (self.ink == Ink::Cover || (self.finger_draw && matches!(self.ink, Ink::Pen | Ink::Highlighter | Ink::Eraser)))
+        {
             match phase {
-                TouchPhase::Started if y >= bar && t >= self.pen_until && self.cover_finger.is_none() && self.stroke.is_none() && !self.gestures.active() => {
+                TouchPhase::Started if y >= bar && t >= self.pen_until && self.draw_finger.is_none() && self.stroke.is_none() && !self.gestures.active() => {
                     self.fling = None;
                     self.swipe_drag = None;
-                    self.cover_finger = Some(id);
-                    self.stroke = Some((Ink::Cover, vec![(x, y - bar)]));
+                    self.draw_finger = Some(id);
+                    self.stroke = Some((self.ink, vec![(x, y - bar)]));
+                    if self.ink == Ink::Eraser {
+                        self.eraser_pos = Some((x, y));
+                        self.erase(x, y - bar);
+                    } else {
+                        self.eraser_pos = None;
+                    }
                     self.invalidate_frame();
                     return (None, true);
                 }
-                TouchPhase::Started if self.cover_finger.is_some_and(|cid| cid != id) => {
-                    // Second finger joined (pinch-zoom): cancel Cover box and fall through to gestures.
-                    self.cover_finger = None;
+                TouchPhase::Started if self.draw_finger.is_some_and(|cid| cid != id) => {
+                    // Second finger joined (pinch-zoom): cancel the mark and fall through to gestures.
+                    self.draw_finger = None;
                     self.stroke = None;
+                    self.eraser_pos = None;
                     self.invalidate_frame();
                 }
-                TouchPhase::Moved if self.cover_finger == Some(id) => {
+                TouchPhase::Moved if self.draw_finger == Some(id) => {
+                    if self.ink == Ink::Eraser {
+                        self.eraser_pos = Some((x, y));
+                        self.erase(x, y - bar);
+                        self.invalidate_frame();
+                        return (None, true);
+                    }
                     if let Some((_, pts)) = self.stroke.as_mut() {
                         pts.push((x, y - bar));
                         self.invalidate_frame();
                         return (None, true);
                     }
                 }
-                TouchPhase::Ended if self.cover_finger == Some(id) => {
-                    self.cover_finger = None;
+                TouchPhase::Ended if self.draw_finger == Some(id) => {
+                    self.draw_finger = None;
+                    self.eraser_pos = None;
                     if let Some((_, pts)) = self.stroke.as_mut() {
                         pts.push((x, y - bar));
                     }
@@ -6794,9 +6847,10 @@ impl Screen {
                     self.invalidate_frame();
                     return (None, true);
                 }
-                TouchPhase::Cancelled if self.cover_finger == Some(id) => {
-                    self.cover_finger = None;
+                TouchPhase::Cancelled if self.draw_finger == Some(id) => {
+                    self.draw_finger = None;
                     self.stroke = None;
+                    self.eraser_pos = None;
                     self.invalidate_frame();
                     return (None, true);
                 }
@@ -7725,6 +7779,11 @@ impl Screen {
         }
         if b == Button::Ocr {
             return self.start_ocr();
+        }
+        if b == Button::ToggleFingerDraw {
+            self.finger_draw = !self.finger_draw;
+            self.persist_prefs();
+            return None;
         }
         if b == Button::LibrarySearch {
             self.confirm = None;
@@ -8678,6 +8737,61 @@ mod tests {
         s2.open(&pdf, Box::new(|| {}));
         assert_eq!(inks(&s2), 2);
         s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interruptor_dedo_dibuja_permite_marcar_con_el_dedo_sin_lapiz() {
+        let dir = std::env::temp_dir().join(format!("cota-dedo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+
+        // Por omisión, el dedo sigue sin pintar (no rompe el desplazamiento normal).
+        assert!(!s.finger_draw);
+        s.set_ink(Ink::Pen);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 0, "con el interruptor apagado, el dedo no debe pintar");
+
+        // Activa el interruptor desde la barra flotante de herramientas (el mismo
+        // botón que toca el usuario en la pantalla).
+        let toggle_r = s.palette_buttons.iter().find(|(b, _)| *b == Button::ToggleFingerDraw).expect("interruptor de dedo").1;
+        let (tx, ty) = ((toggle_r[0] + toggle_r[2]) * 0.5, (toggle_r[1] + toggle_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, tx, ty);
+        s.touch(1, TouchPhase::Ended, tx, ty);
+        assert!(s.finger_draw);
+
+        // Ahora el mismo arrastre con el dedo sí pinta con el Lápiz.
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 1, "con el interruptor encendido, el dedo debe pintar con el Lápiz");
+
+        // Un segundo dedo (pellizco) cancela el trazo en curso en vez de pintarlo.
+        s.touch(8, TouchPhase::Started, 210.0, top + 705.0);
+        s.touch(9, TouchPhase::Started, 400.0, top + 705.0);
+        s.touch(8, TouchPhase::Cancelled, 210.0, top + 705.0);
+        s.touch(9, TouchPhase::Cancelled, 400.0, top + 705.0);
+        assert_eq!(inks(&s), 1, "pellizco con dos dedos no debe agregar un trazo");
+
+        // Persiste tras reabrir la biblioteca.
+        s.close();
+        let mut s2 = Screen::new(1.0);
+        s2.set_library(dir.clone());
+        assert!(s2.finger_draw, "el interruptor debe persistir");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
