@@ -395,6 +395,8 @@ enum PopHit {
     ApplyStamp(usize),
     /// Activa (pide crear) o desactiva (quita de una) el PIN de la app.
     ToggleAppPin,
+    /// Traba/destraba el dibujo (ver `Screen::draw_locked`).
+    ToggleDrawLocked,
 }
 
 /// Acción dentro de la pastilla flotante de búsqueda de texto.
@@ -633,6 +635,10 @@ pub struct Screen {
     /// Tipo de forma vacía que dibuja la herramienta `Ink::Shape` (se cicla
     /// tocando otra vez el mismo botón de herramienta ya seleccionada).
     shape_kind: visor_core::motor::annot::Shape,
+    /// Traba el dibujo: ni el dedo ni el lápiz/S Pen marcan nada (ambos solo
+    /// desplazan/hacen zoom), sin importar la herramienta activa. Útil para
+    /// pasar páginas con el lápiz sin riesgo de manchar el documento.
+    draw_locked: bool,
     /// Caja de texto pendiente de confirmar desde el teclado nativo.
     pending_text: Option<PendingText>,
     /// Arrastre activo de una caja de texto existente.
@@ -837,6 +843,7 @@ impl Screen {
             draw_finger: None,
             finger_draw: false,
             shape_kind: visor_core::motor::annot::Shape::Arrow,
+            draw_locked: false,
             pending_text: None,
             text_drag: None,
             text_tap: None,
@@ -5661,7 +5668,7 @@ impl Screen {
                 let inner_w = pw - 2.0 * pad;
                 let row_h = 46.0 * s;
                 let gap = 8.0 * s;
-                let ph = pad + 26.0 * s + 10.0 * s + 4.0 * row_h + 3.0 * gap + pad;
+                let ph = pad + 26.0 * s + 10.0 * s + 5.0 * row_h + 4.0 * gap + pad;
                 let px = 12.0 * s;
                 let py = bar as f32 + 8.0 * s;
 
@@ -5734,6 +5741,28 @@ impl Screen {
                 let pin_knob_cx = if has_pin { pin_swx + pin_sw_w - pin_sw_h * 0.5 } else { pin_swx + pin_sw_h * 0.5 };
                 fill_circle(&mut cv, pin_knob_cx, pin_swy + pin_sw_h * 0.5, pin_knob_r, 0xFFFFFF, 255);
                 self.popover_hits.push((PopHit::ToggleAppPin, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let lock_label = visor_core::i18n::pick(
+                    "Lock drawing",
+                    "Trabar el dibujo",
+                    "Zeichnen sperren",
+                    "Verrouiller le dessin",
+                    "Travar desenho",
+                    "Blocca il disegno",
+                );
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, lock_label, 14.0 * s, TEXT_PRIMARY());
+                let lock_sw_w = 44.0 * s;
+                let lock_sw_h = 24.0 * s;
+                let lock_swx = sx + inner_w - lock_sw_w - 12.0 * s;
+                let lock_swy = y + (row_h - lock_sw_h) * 0.5;
+                fill_rrect(&mut cv, lock_swx, lock_swy, lock_sw_w, lock_sw_h, lock_sw_h * 0.5, if self.draw_locked { ACCENT } else { BORDER() }, 255);
+                let lock_knob_r = lock_sw_h * 0.5 - 2.5 * s;
+                let lock_knob_cx = if self.draw_locked { lock_swx + lock_sw_w - lock_sw_h * 0.5 } else { lock_swx + lock_sw_h * 0.5 };
+                fill_circle(&mut cv, lock_knob_cx, lock_swy + lock_sw_h * 0.5, lock_knob_r, 0xFFFFFF, 255);
+                self.popover_hits.push((PopHit::ToggleDrawLocked, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
                 y += row_h + gap;
 
                 let about_label = visor_core::i18n::pick("About", "Acerca de", "Über", "À propos", "Sobre", "Informazioni");
@@ -6357,6 +6386,9 @@ impl Screen {
                     self.pending_action = Some(Action::AskPin(title));
                 }
             }
+            PopHit::ToggleDrawLocked => {
+                self.draw_locked = !self.draw_locked;
+            }
             // Ya se intercepta en `handle_popover` antes de llegar aquí (necesita
             // `&mut self` dos veces para `self.button(b)`, que esta función no puede dar).
             PopHit::QuickButton(_) => {}
@@ -6848,6 +6880,7 @@ impl Screen {
         // finger joining (pinch-zoom) cancels the in-progress mark and falls
         // through to the normal gesture recognizer below.
         if self.viewer.is_some()
+            && !self.draw_locked
             && (matches!(self.ink, Ink::Cover | Ink::Shape) || (self.finger_draw && matches!(self.ink, Ink::Pen | Ink::Highlighter | Ink::Eraser)))
         {
             match phase {
@@ -7030,7 +7063,7 @@ impl Screen {
     pub fn pen(&mut self, phase: TouchPhase, x: f64, y: f64, eraser: bool) -> (Option<Action>, bool) {
         let t = self.now();
         self.pen_until = t + 0.6;
-        if self.viewer.is_none() {
+        if self.viewer.is_none() || self.draw_locked {
             return self.touch(PEN_ID, phase, x, y);
         }
         if let Some(r) = self.handle_popover(PEN_ID, phase, x, y) {
@@ -9188,6 +9221,70 @@ mod tests {
         // Lo apaga de nuevo y deja el estado global limpio para el resto de tests.
         ui_tablet::set_light_theme(false);
         s2.persist_prefs();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trabar_desenho_impide_marcar_con_el_dedo_y_con_el_lapiz() {
+        let dir = std::env::temp_dir().join(format!("cota-traba-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+
+        // Activa el interruptor «el dedo dibuja» y selecciona el Lápiz: sin la
+        // traba, un arrastre con el dedo ya pintaría (lo confirmamos luego).
+        s.finger_draw = true;
+        s.set_ink(Ink::Pen);
+        assert!(!s.draw_locked);
+
+        // Activa «Trabar el dibujo» desde el menú ☰.
+        assert!(s.button(Button::Menu).is_none());
+        s.paint(&mut buf, w, h);
+        let row = s.popover_hits.iter().find(|(h, _)| *h == PopHit::ToggleDrawLocked).map(|h| h.1).expect("fila de trabar el dibujo");
+        let (rx, ry) = ((row[0] + row[2]) * 0.5, (row[1] + row[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, rx, ry);
+        s.touch(1, TouchPhase::Ended, rx, ry);
+        assert!(s.draw_locked, "se activó al tocar la fila");
+
+        // Con el dedo y Lápiz + «el dedo dibuja» ON: ya no pinta nada (antes sí pintaría).
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 0, "trabado: el dedo no debe pintar aunque el interruptor esté activo");
+
+        // Con Cover (que normalmente siempre pinta con cualquier toque) tampoco.
+        s.set_ink(Ink::Cover);
+        s.touch(8, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(8, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(8, TouchPhase::Ended, 500.0, top + 760.0);
+        assert!(s.viewer.as_ref().unwrap().annotations(0).iter().all(|a| a.subtype != "Square"), "trabado: ni Cover debe pintar");
+
+        // El lápiz (S Pen) de verdad tampoco pinta: cae en el camino de desplazamiento.
+        s.set_ink(Ink::Pen);
+        let (r0, _) = s.pen(TouchPhase::Started, 300.0, top + 500.0, false);
+        assert!(r0.is_none());
+        s.pen(TouchPhase::Moved, 300.0, top + 650.0, false);
+        s.pen(TouchPhase::Ended, 300.0, top + 650.0, false);
+        assert_eq!(inks(&s), 0, "trabado: ni el lápiz real debe pintar");
+
+        // Al destrabar, todo vuelve a funcionar igual que antes.
+        s.draw_locked = false;
+        s.pen_until = 0.0; // simula que pasó el período de gracia tras usar el lápiz real arriba.
+        s.touch(9, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(9, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(9, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 1, "destrabado: el dedo vuelve a pintar con el Lápiz");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
