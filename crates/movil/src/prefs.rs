@@ -136,6 +136,7 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
                     "text" => Ink::Text,
                     "cover" => Ink::Cover,
                     "lasso" => Ink::Lasso,
+                    "shape" => Ink::Shape,
                     _ => Ink::Pen,
                 };
             }
@@ -221,6 +222,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         Ink::Text => "text",
         Ink::Cover => "cover",
         Ink::Lasso => "lasso",
+        Ink::Shape => "shape",
     };
     let dock = match p.dock {
         Dock::Top => "top",

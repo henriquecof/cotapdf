@@ -46,6 +46,7 @@ use ui_tablet::{
     icon_back, icon_bookmark, icon_close, icon_color_wheel, icon_cover, icon_duplicate_page, icon_eraser,
     icon_fit_page, icon_fit_width, icon_folder, icon_grip, icon_lasso,
     icon_highlighter, icon_menu, icon_next, icon_pen, icon_plus, icon_redo, icon_rotate_cw, icon_save, icon_search, icon_share,
+    icon_shape,
     icon_sidebar, icon_signature, icon_stamp, icon_star, icon_swipe_horiz, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle,
     stroke_rrect,
     u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
@@ -272,6 +273,8 @@ pub enum Ink {
     Cover,
     Lasso,
     Eraser,
+    /// Rectángulo/óvalo/línea/flecha vacíos (el tipo concreto vive en `Screen::shape_kind`).
+    Shape,
 }
 
 /// Acción de la barra flotante sobre una selección hecha con el Lazo.
@@ -627,6 +630,9 @@ pub struct Screen {
     /// vez de solo desplazar la página; Cover ya dibuja con el dedo sin este
     /// interruptor. Apagado por omisión para no romper el desplazamiento normal.
     finger_draw: bool,
+    /// Tipo de forma vacía que dibuja la herramienta `Ink::Shape` (se cicla
+    /// tocando otra vez el mismo botón de herramienta ya seleccionada).
+    shape_kind: visor_core::motor::annot::Shape,
     /// Caja de texto pendiente de confirmar desde el teclado nativo.
     pending_text: Option<PendingText>,
     /// Arrastre activo de una caja de texto existente.
@@ -830,6 +836,7 @@ impl Screen {
             stroke: None,
             draw_finger: None,
             finger_draw: false,
+            shape_kind: visor_core::motor::annot::Shape::Arrow,
             pending_text: None,
             text_drag: None,
             text_tap: None,
@@ -1191,7 +1198,7 @@ impl Screen {
     /// Grosor/tamaño lógico actual y rango `(min, max)` de la herramienta activa.
     fn active_width_info(&self) -> (f64, f64, f64) {
         match self.ink {
-            Ink::Pen | Ink::Lasso | Ink::Cover => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
+            Ink::Pen | Ink::Lasso | Ink::Cover | Ink::Shape => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
             Ink::Highlighter => (self.hl_widths[self.hl_width_idx], HL_MIN, HL_MAX),
             Ink::Text => (self.text_sizes[self.text_size_idx], TEXT_MIN, TEXT_MAX),
             Ink::Eraser => (self.eraser_widths[self.eraser_width_idx], ERASER_MIN, ERASER_MAX),
@@ -1204,13 +1211,13 @@ impl Screen {
             Ink::Highlighter => self.hl_widths[self.hl_width_idx] = w.clamp(HL_MIN, HL_MAX),
             Ink::Text => self.text_sizes[self.text_size_idx] = w.clamp(TEXT_MIN, TEXT_MAX),
             Ink::Eraser => self.eraser_widths[self.eraser_width_idx] = w.clamp(ERASER_MIN, ERASER_MAX),
-            Ink::Lasso | Ink::Cover => {}
+            Ink::Lasso | Ink::Cover | Ink::Shape => {}
         }
     }
 
     fn active_width_presets(&self) -> (&[f64; 3], usize) {
         match self.ink {
-            Ink::Pen | Ink::Lasso | Ink::Cover => (&self.pen_widths, self.pen_width_idx),
+            Ink::Pen | Ink::Lasso | Ink::Cover | Ink::Shape => (&self.pen_widths, self.pen_width_idx),
             Ink::Highlighter => (&self.hl_widths, self.hl_width_idx),
             Ink::Text => (&self.text_sizes, self.text_size_idx),
             Ink::Eraser => (&self.eraser_widths, self.eraser_width_idx),
@@ -3295,6 +3302,46 @@ impl Screen {
             }
             return;
         }
+        if *tool == Ink::Shape {
+            let a = pts[0];
+            let b = *pts.last().unwrap_or(&a);
+            let (ax, ay) = (a.0 as f32, (a.1 + bar as f64) as f32);
+            let (bx, by) = (b.0 as f32, (b.1 + bar as f64) as f32);
+            if (ax - bx).abs() < 1.0 && (ay - by).abs() < 1.0 {
+                return;
+            }
+            let (width, _) = self.stroke_style(Ink::Shape);
+            let col = self.pen_palette[self.pen_color];
+            let t = (width as f32).max(1.2);
+            let mut cv = Canvas { px: buf, w, h };
+            match self.shape_kind {
+                visor_core::motor::annot::Shape::Rect => {
+                    let (x0, x1) = (ax.min(bx), ax.max(bx));
+                    let (y0, y1) = (ay.min(by), ay.max(by));
+                    stroke_rrect(&mut cv, x0, y0, x1 - x0, y1 - y0, 1.5, t, col, 235);
+                }
+                visor_core::motor::annot::Shape::Ellipse => {
+                    let (cx, cy) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+                    let (rx, ry) = ((bx - ax).abs() * 0.5, (by - ay).abs() * 0.5);
+                    let segs = 48usize;
+                    for i in 0..segs {
+                        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                        draw_line(&mut cv, cx + rx * a0.cos(), cy + ry * a0.sin(), cx + rx * a1.cos(), cy + ry * a1.sin(), t, col, 235);
+                    }
+                }
+                visor_core::motor::annot::Shape::Line => {
+                    draw_line(&mut cv, ax, ay, bx, by, t, col, 235);
+                }
+                visor_core::motor::annot::Shape::Arrow => {
+                    draw_line(&mut cv, ax, ay, bx, by, t, col, 235);
+                    let [w1, w2] = visor_core::motor::annot::arrow_head((ax as f64, ay as f64), (bx as f64, by as f64), width);
+                    draw_line(&mut cv, w1.0 as f32, w1.1 as f32, bx, by, t, col, 235);
+                    draw_line(&mut cv, w2.0 as f32, w2.1 as f32, bx, by, t, col, 235);
+                }
+            }
+            return;
+        }
         let (width, _) = self.stroke_style(*tool);
         let color = match *tool {
             Ink::Highlighter => self.hl_palette[self.hl_color],
@@ -4590,7 +4637,7 @@ impl Screen {
         let undo_m = 34.0 * s;
         let undo_pair_m = undo_m * 2.0 + 4.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (6.0 * tool_m + 5.0 * tool_gap) + div_m + undo_pair_m + div_m + undo_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (7.0 * tool_m + 6.0 * tool_gap) + div_m + undo_pair_m + div_m + undo_m;
         if ink == Ink::Lasso {
             let extra = if paste_pill_main > 0.0 { div_m + paste_pill_main } else { 0.0 };
             let total_m = base_m + extra;
@@ -4855,7 +4902,7 @@ impl Screen {
         cursor += handle_m + handle_gap;
 
         // 1. Tools: Pen, Highlighter, Text, Filled Cover Rectangle, Lasso, Eraser.
-        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Cover, Ink::Lasso, Ink::Eraser] {
+        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Cover, Ink::Shape, Ink::Lasso, Ink::Eraser] {
             let active = ink == tool;
             let (bx, by, bw, bh) = item_rect(cursor, tool_m, 36.0 * s);
             fill_rrect(
@@ -4879,6 +4926,7 @@ impl Screen {
                 Ink::Cover => icon_cover(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, cover_col),
                 Ink::Lasso => icon_lasso(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
                 Ink::Eraser => icon_eraser(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
+                Ink::Shape => icon_shape(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, self.shape_kind),
             }
             self.palette_buttons
                 .push((Button::Tool(tool), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
@@ -5260,7 +5308,7 @@ impl Screen {
 
                 let mut y = py + pad;
                 let title = match ink {
-                    Ink::Pen | Ink::Lasso | Ink::Cover => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
+                    Ink::Pen | Ink::Lasso | Ink::Cover | Ink::Shape => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
                     Ink::Highlighter => visor_core::i18n::pick("Highlighter width", "Grosor del subrayador", "Markerbreite", "Épaisseur du surligneur", "Espessura do marca-texto", "Spessore evidenziatore"),
                     Ink::Text => visor_core::i18n::pick("Text size", "Tamaño del texto", "Textgröße", "Taille du texte", "Tamanho do texto", "Dimensione testo"),
                     Ink::Eraser => visor_core::i18n::pick("Eraser size", "Grosor del borrador", "Radierergröße", "Taille de la gomme", "Tamanho da borracha", "Dimensione gomma"),
@@ -6194,7 +6242,7 @@ impl Screen {
                     Ink::Highlighter => self.hl_width_idx = k.min(2),
                     Ink::Text => self.text_size_idx = k.min(2),
                     Ink::Eraser => self.eraser_width_idx = k.min(2),
-                    Ink::Lasso | Ink::Cover => {}
+                    Ink::Lasso | Ink::Cover | Ink::Shape => {}
                 }
                 self.persist_prefs();
             }
@@ -6800,7 +6848,7 @@ impl Screen {
         // finger joining (pinch-zoom) cancels the in-progress mark and falls
         // through to the normal gesture recognizer below.
         if self.viewer.is_some()
-            && (self.ink == Ink::Cover || (self.finger_draw && matches!(self.ink, Ink::Pen | Ink::Highlighter | Ink::Eraser)))
+            && (matches!(self.ink, Ink::Cover | Ink::Shape) || (self.finger_draw && matches!(self.ink, Ink::Pen | Ink::Highlighter | Ink::Eraser)))
         {
             match phase {
                 TouchPhase::Started if y >= bar && t >= self.pen_until && self.draw_finger.is_none() && self.stroke.is_none() && !self.gestures.active() => {
@@ -7113,7 +7161,7 @@ impl Screen {
                     self.invalidate_frame();
                     self.eraser_pos = Some((x, y));
                     self.erase(vx, vy);
-                } else if tool == Ink::Cover {
+                } else if tool == Ink::Cover || tool == Ink::Shape {
                     self.invalidate_frame();
                 } else if self.live.drawn_pts > 0 {
                     self.live.dirty_only = true;
@@ -7223,6 +7271,24 @@ impl Screen {
             match v.add_cover_color(page, pa, pb, rgb) {
                 Ok(()) => self.schedule_autosave(),
                 Err(e) => self.message = Some(format!("Could not draw rectangle: {e}")),
+            }
+            return;
+        }
+        if tool == Ink::Shape {
+            let Some(&a_sc) = pts.first() else { return };
+            let Some(&b_sc) = pts.last() else { return };
+            let (px, rgb) = self.stroke_style(Ink::Shape);
+            let kind = self.shape_kind;
+            let Some(v) = self.viewer.as_mut() else { return };
+            let Some((page, pa)) = v.page_point(a_sc.0, a_sc.1) else { return };
+            let Some(pb) = v.page_point_on(page, b_sc.0, b_sc.1) else { return };
+            if (pb.x - pa.x).abs().max((pb.y - pa.y).abs()) < 4.0 {
+                return;
+            }
+            let width = px / v.zoom();
+            match v.add_shape_styled(page, kind, pa, pb, rgb, width) {
+                Ok(()) => self.schedule_autosave(),
+                Err(e) => self.message = Some(format!("Could not draw shape: {e}")),
             }
             return;
         }
@@ -7852,6 +7918,15 @@ impl Screen {
                         } else {
                             self.open_color_picker();
                         }
+                    } else if t == Ink::Shape {
+                        use visor_core::motor::annot::Shape;
+                        self.shape_kind = match self.shape_kind {
+                            Shape::Rect => Shape::Ellipse,
+                            Shape::Ellipse => Shape::Line,
+                            Shape::Line => Shape::Arrow,
+                            Shape::Arrow => Shape::Rect,
+                        };
+                        self.persist_prefs();
                     } else if matches!(self.popover, Some(Popover::Size)) {
                         self.popover = None;
                     } else {
@@ -7948,7 +8023,7 @@ impl Screen {
                         self.eraser_width_idx = k;
                         s
                     }
-                    Ink::Lasso | Ink::Cover => false,
+                    Ink::Lasso | Ink::Cover | Ink::Shape => false,
                 };
                 if !already {
                     self.persist_prefs();
@@ -8791,6 +8866,78 @@ mod tests {
         let mut s2 = Screen::new(1.0);
         s2.set_library(dir.clone());
         assert!(s2.finger_draw, "el interruptor debe persistir");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn herramienta_forma_dibuja_rectangulo_ovalo_linea_y_flecha_con_el_dedo() {
+        let dir = std::env::temp_dir().join(format!("cota-forma-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let count_sub = |s: &Screen, sub: &str| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == sub).count();
+
+        // Selecciona la herramienta Forma desde la barra flotante.
+        let tool_r = s.palette_buttons.iter().find(|(b, _)| *b == Button::Tool(Ink::Shape)).expect("botón de forma").1;
+        let (tx, ty) = ((tool_r[0] + tool_r[2]) * 0.5, (tool_r[1] + tool_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, tx, ty);
+        s.touch(1, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.ink, Ink::Shape);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Arrow, "por omisión dibuja flechas");
+
+        // Con el dedo (sin activar el interruptor «el dedo dibuja») ya se puede marcar.
+        assert!(!s.finger_draw);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Line"), 1, "la flecha se guarda como anotación Line con punta abierta");
+
+        // Toca otra vez el botón ya activo para ciclar: Arrow -> Rect.
+        s.touch(2, TouchPhase::Started, tx, ty);
+        s.touch(2, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Rect);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Square"), 1);
+
+        // Rect -> Ellipse.
+        s.touch(3, TouchPhase::Started, tx, ty);
+        s.touch(3, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Ellipse);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Circle"), 1);
+
+        // Ellipse -> Line.
+        s.touch(4, TouchPhase::Started, tx, ty);
+        s.touch(4, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Line);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Line"), 2, "ya había 1 Line de la flecha; ahora hay 2");
+
+        // Line -> Arrow (vuelve al principio del ciclo).
+        s.touch(5, TouchPhase::Started, tx, ty);
+        s.touch(5, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Arrow);
+
+        // Un arrastre demasiado corto no deja nada (igual que Cover).
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Ended, 201.0, top + 701.0);
+        assert_eq!(count_sub(&s, "Square") + count_sub(&s, "Circle") + count_sub(&s, "Line"), 4, "el arrastre mínimo no debe crear nada nuevo");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

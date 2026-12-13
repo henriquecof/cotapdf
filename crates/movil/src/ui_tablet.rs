@@ -509,6 +509,36 @@ pub fn icon_cover(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, fill_col: u
     stroke_rrect(cv, x0, y0, w, h, 2.2 * s, (1.6 * s).max(1.2), c, 255);
 }
 
+/// Icono de la herramienta de formas vacías: cambia según `kind` (Rect,
+/// Ellipse, Line, Arrow) para que el usuario vea qué va a dibujar antes de
+/// arrastrar; tocar de nuevo el botón ya activo cicla entre las cuatro.
+pub fn icon_shape(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, kind: visor_core::motor::annot::Shape) {
+    use visor_core::motor::annot::Shape;
+    let t = (1.7 * s).max(1.2);
+    match kind {
+        Shape::Rect => {
+            stroke_rrect(cv, cx - 7.0 * s, cy - 5.5 * s, 14.0 * s, 11.0 * s, 1.6 * s, t, c, 255);
+        }
+        Shape::Ellipse => {
+            let segs = 28usize;
+            let (rx, ry) = (7.0 * s, 5.5 * s);
+            for i in 0..segs {
+                let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                draw_line(cv, cx + rx * a0.cos(), cy + ry * a0.sin(), cx + rx * a1.cos(), cy + ry * a1.sin(), t, c, 255);
+            }
+        }
+        Shape::Line => {
+            draw_line(cv, cx - 7.2 * s, cy + 5.2 * s, cx + 7.2 * s, cy - 5.2 * s, t, c, 255);
+        }
+        Shape::Arrow => {
+            draw_line(cv, cx - 7.2 * s, cy + 5.2 * s, cx + 6.4 * s, cy - 5.0 * s, t, c, 255);
+            draw_line(cv, cx + 6.4 * s, cy - 5.0 * s, cx + 1.6 * s, cy - 5.4 * s, t, c, 255);
+            draw_line(cv, cx + 6.4 * s, cy - 5.0 * s, cx + 4.4 * s, cy - 0.6 * s, t, c, 255);
+        }
+    }
+}
+
 /// Horizontal page swipe mode icon (page outline with left-right swipe arrows).
 pub fn icon_swipe_horiz(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let t = (1.6 * s).max(1.2);
