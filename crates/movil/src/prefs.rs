@@ -17,6 +17,10 @@ use crate::{
 
 const PREFS_FILE: &str = ".cota_prefs.txt";
 const STATE_FILE: &str = ".cota_estado.txt";
+const FAVORITES_FILE: &str = ".cota_favoritos.txt";
+const SIGNATURE_FILE: &str = ".cota_firma.txt";
+const BOOKMARKS_FILE: &str = ".cota_marcadores.txt";
+const PIN_FILE: &str = ".cota_pin.txt";
 const MAX_SAVED_PAGES: usize = 500;
 
 /// Preferencias de dibujo de la barra de herramientas.
@@ -43,6 +47,8 @@ pub struct ToolPrefs {
     pub dock: Dock,
     /// Optional explicit UI language override persisted alongside tool preferences.
     pub lang: Option<visor_core::i18n::Lang>,
+    /// Tema claro activado (por defecto, oscuro).
+    pub light_theme: bool,
 }
 
 impl Default for ToolPrefs {
@@ -67,6 +73,7 @@ impl Default for ToolPrefs {
             horizontal_swipe: false,
             dock: Dock::Top,
             lang: None,
+            light_theme: false,
         }
     }
 }
@@ -189,6 +196,9 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
             "lang" => {
                 p.lang = visor_core::i18n::Lang::from_code(v);
             }
+            "light_theme" => {
+                p.light_theme = matches!(v, "1" | "true" | "yes");
+            }
             _ => {}
         }
     }
@@ -221,6 +231,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
             .join(",")
     };
     let lang_line = p.lang.map(|l| format!("lang={}\n", l.code())).unwrap_or_default();
+    let light = if p.light_theme { "true" } else { "false" };
     let out = format!(
         "ink={ink}\n\
          pen_palette={}\n\
@@ -240,6 +251,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
          straight_highlight={straight}\n\
          horizontal_swipe={horiz_swipe}\n\
          dock={dock}\n\
+         light_theme={light}\n\
          {lang_line}",
         fmt_pal(&p.pen_palette),
         fmt_pal(&p.hl_palette),
@@ -290,4 +302,131 @@ pub fn save_pages(dir: &Path, pages: &HashMap<String, usize>) {
         }
     }
     write_atomic(&dir.join(STATE_FILE), &out);
+}
+
+/// Carga el conjunto de rutas (relativas a la biblioteca) marcadas como favoritas,
+/// desde `dir/.cota_favoritos.txt` (una por línea).
+pub fn load_favorites(dir: &Path) -> std::collections::HashSet<String> {
+    let Ok(txt) = std::fs::read_to_string(dir.join(FAVORITES_FILE)) else {
+        return std::collections::HashSet::new();
+    };
+    txt.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+/// Guarda el conjunto de favoritos en `dir/.cota_favoritos.txt`.
+pub fn save_favorites(dir: &Path, favorites: &std::collections::HashSet<String>) {
+    let mut items: Vec<&String> = favorites.iter().collect();
+    items.sort();
+    let mut out = String::new();
+    for name in items {
+        if !name.contains('\n') && !name.contains('\r') {
+            out.push_str(name);
+            out.push('\n');
+        }
+    }
+    write_atomic(&dir.join(FAVORITES_FILE), &out);
+}
+
+/// Carga la firma guardada (trazos normalizados 0..1 dentro de su propia caja),
+/// desde `dir/.cota_firma.txt`. Cada trazo es una línea `x,y x,y x,y ...`.
+pub fn load_signature(dir: &Path) -> Option<Vec<Vec<(f32, f32)>>> {
+    let txt = std::fs::read_to_string(dir.join(SIGNATURE_FILE)).ok()?;
+    let mut strokes = Vec::new();
+    for line in txt.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let pts: Vec<(f32, f32)> = line
+            .split(' ')
+            .filter_map(|p| {
+                let (xs, ys) = p.split_once(',')?;
+                Some((xs.parse::<f32>().ok()?, ys.parse::<f32>().ok()?))
+            })
+            .collect();
+        if pts.len() >= 2 {
+            strokes.push(pts);
+        }
+    }
+    (!strokes.is_empty()).then_some(strokes)
+}
+
+/// Guarda la firma (trazos normalizados) en `dir/.cota_firma.txt`.
+pub fn save_signature(dir: &Path, strokes: &[Vec<(f32, f32)>]) {
+    let mut out = String::new();
+    for stroke in strokes {
+        if stroke.len() < 2 {
+            continue;
+        }
+        let line: Vec<String> = stroke.iter().map(|(x, y)| format!("{x:.4},{y:.4}")).collect();
+        out.push_str(&line.join(" "));
+        out.push('\n');
+    }
+    write_atomic(&dir.join(SIGNATURE_FILE), &out);
+}
+
+/// Borra la firma guardada (si existe).
+pub fn clear_signature(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(SIGNATURE_FILE));
+}
+
+/// Carga los marcadores manuales de página: `clave_de_documento -> [página, ...]`,
+/// desde `dir/.cota_marcadores.txt`. Cada línea: `clave\tp1,p2,p3`.
+pub fn load_bookmarks(dir: &Path) -> HashMap<String, Vec<usize>> {
+    let mut map = HashMap::new();
+    let Ok(txt) = std::fs::read_to_string(dir.join(BOOKMARKS_FILE)) else {
+        return map;
+    };
+    for line in txt.lines() {
+        let Some((key, pages)) = line.split_once('\t') else { continue };
+        if key.is_empty() {
+            continue;
+        }
+        let mut list: Vec<usize> = pages.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        list.sort_unstable();
+        list.dedup();
+        if !list.is_empty() {
+            map.insert(key.to_string(), list);
+        }
+    }
+    map
+}
+
+/// Guarda los marcadores manuales de página en `dir/.cota_marcadores.txt`.
+pub fn save_bookmarks(dir: &Path, marks: &HashMap<String, Vec<usize>>) {
+    let mut keys: Vec<&String> = marks.keys().collect();
+    keys.sort();
+    let mut out = String::new();
+    for key in keys {
+        if key.contains('\n') || key.contains('\r') || key.contains('\t') {
+            continue;
+        }
+        let pages = &marks[key];
+        if pages.is_empty() {
+            continue;
+        }
+        let joined: Vec<String> = pages.iter().map(|p| p.to_string()).collect();
+        out.push_str(key);
+        out.push('\t');
+        out.push_str(&joined.join(","));
+        out.push('\n');
+    }
+    write_atomic(&dir.join(BOOKMARKS_FILE), &out);
+}
+
+/// Carga el hash del PIN de la app (SHA-256 en hexadecimal), si hay uno guardado.
+pub fn load_pin_hash(dir: &Path) -> Option<String> {
+    let txt = std::fs::read_to_string(dir.join(PIN_FILE)).ok()?;
+    let h = txt.trim().to_string();
+    (!h.is_empty()).then_some(h)
+}
+
+/// Guarda (o borra, con `None`) el hash del PIN de la app.
+pub fn save_pin_hash(dir: &Path, hash: Option<&str>) {
+    match hash {
+        Some(h) => write_atomic(&dir.join(PIN_FILE), h),
+        None => {
+            let _ = std::fs::remove_file(dir.join(PIN_FILE));
+        }
+    }
 }

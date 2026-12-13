@@ -2,13 +2,13 @@
 //! abrir el selector de archivos para importar y recoger los PDF que llegan
 //! (importados, «Abrir con» o «Compartir»), ya copiados a la biblioteca.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jni::objects::{JObject, JString, JValue};
 use jni::JNIEnv;
 use winit::platform::android::activity::AndroidApp;
 
-use crate::{FolderResult, Platform, SearchResult, TextResult};
+use crate::{FolderResult, Platform, PasswordResult, PinResult, OcrResult, SearchResult, TextResult};
 
 pub struct AndroidPlatform {
     vm: jni::JavaVM,
@@ -84,6 +84,16 @@ impl Platform for AndroidPlatform {
         })
     }
 
+    fn import_folder(&mut self, dest: &std::path::Path) -> Result<(), String> {
+        let ruta = dest.to_string_lossy().into_owned();
+        self.call(|env, a| {
+            let js = env.new_string(&ruta)?;
+            let j_obj = JObject::from(js);
+            env.call_method(a, "importarPastaEn", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
+                .map(|_| ())
+        })
+    }
+
     fn take(&mut self) -> Option<Result<PathBuf, String>> {
         if let Some(e) = self.string("takeError") {
             return Some(Err(e));
@@ -93,6 +103,15 @@ impl Platform for AndroidPlatform {
 
     fn busy(&mut self) -> bool {
         self.call(|env, a| env.call_method(a, "busy", "()I", &[])?.i()).map(|n| n > 0).unwrap_or(false)
+    }
+
+    fn import_progress(&mut self) -> Option<(u32, u32)> {
+        let total = self.call(|env, a| env.call_method(a, "importTotal", "()I", &[])?.i()).unwrap_or(0);
+        if total <= 0 {
+            return None;
+        }
+        let done = self.call(|env, a| env.call_method(a, "importDone", "()I", &[])?.i()).unwrap_or(0);
+        Some((done.max(0) as u32, total as u32))
     }
 
     fn insets(&mut self) -> (i32, i32) {
@@ -206,6 +225,64 @@ impl Platform for AndroidPlatform {
             Some(FolderResult::Create(rest.to_string()))
         } else {
             Some(FolderResult::Cancel)
+        }
+    }
+
+    fn ask_password(&mut self, _path: &Path) -> Result<(), String> {
+        self.call(|env, a| env.call_method(a, "pedirContrasena", "()V", &[]).map(|_| ()))
+    }
+
+    fn take_password(&mut self) -> Option<PasswordResult> {
+        let raw = self.string("takePasswordEvent")?;
+        if let Some(rest) = raw.strip_prefix('P') {
+            Some(PasswordResult::Submit(rest.to_string()))
+        } else {
+            Some(PasswordResult::Cancel)
+        }
+    }
+
+    fn ask_pin(&mut self, title: &str) -> Result<(), String> {
+        let title = title.to_string();
+        self.call(|env, a| {
+            let js = env.new_string(&title)?;
+            let j_obj = JObject::from(js);
+            env.call_method(a, "pedirPin", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
+                .map(|_| ())
+        })
+    }
+
+    fn take_pin(&mut self) -> Option<PinResult> {
+        let raw = self.string("takePinEvent")?;
+        if let Some(rest) = raw.strip_prefix('P') {
+            Some(PinResult::Submit(rest.to_string()))
+        } else {
+            Some(PinResult::Cancel)
+        }
+    }
+
+    fn run_ocr(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+        let rgba = rgba.to_vec();
+        self.call(|env, a| {
+            let arr = env.byte_array_from_slice(&rgba)?;
+            let j_arr = JObject::from(arr);
+            env.call_method(
+                a,
+                "reconocerTexto",
+                "([BII)V",
+                &[JValue::Object(&j_arr), JValue::Int(w as i32), JValue::Int(h as i32)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    fn take_ocr(&mut self) -> Option<OcrResult> {
+        let raw = self.string("takeOcrEvent")?;
+        if let Some(rest) = raw.strip_prefix('T') {
+            Some(OcrResult::Done(rest.to_string()))
+        } else if let Some(rest) = raw.strip_prefix('E') {
+            Some(OcrResult::Error(rest.to_string()))
+        } else {
+            Some(OcrResult::Error("OCR: respuesta desconocida".into()))
         }
     }
 }
@@ -330,6 +407,12 @@ pub fn main(app: AndroidApp) {
                         screen.set_message(e);
                     }
                 }
+                Action::ImportFolder(dir) => {
+                    check_jni = true;
+                    if let Err(e) = platform.import_folder(&dir) {
+                        screen.set_message(e);
+                    }
+                }
                 Action::CreateFolder => {
                     check_jni = true;
                     if let Err(e) = platform.create_folder() {
@@ -337,7 +420,16 @@ pub fn main(app: AndroidApp) {
                         screen.set_message(e);
                     }
                 }
-                Action::Open(p) => screen.open(&p, make_notify()),
+                Action::Open(p) => {
+                    screen.open(&p, make_notify());
+                    if screen.is_asking_password() {
+                        check_jni = true;
+                        if let Err(e) = platform.ask_password(&p) {
+                            screen.cancel_password_input();
+                            screen.set_message(e);
+                        }
+                    }
+                }
                 Action::Remove(p) => {
                     let res = if p.is_dir() {
                         std::fs::remove_dir_all(&p)
@@ -364,6 +456,26 @@ pub fn main(app: AndroidApp) {
                     if let Err(e) = platform.search(&initial) {
                         screen.cancel_search_input();
                         screen.set_message(e);
+                    }
+                }
+                Action::SearchLibrary(initial) => {
+                    check_jni = true;
+                    if let Err(e) = platform.search(&initial) {
+                        screen.cancel_library_search_input();
+                        screen.set_message(e);
+                    }
+                }
+                Action::AskPin(title) => {
+                    check_jni = true;
+                    if let Err(e) = platform.ask_pin(&title) {
+                        screen.cancel_pin_input();
+                        screen.set_message(e);
+                    }
+                }
+                Action::RunOcr { w, h, rgba } => {
+                    check_jni = true;
+                    if let Err(e) = platform.run_ocr(&rgba, w, h) {
+                        screen.finish_ocr(OcrResult::Error(e));
                     }
                 }
                 Action::Share(p) => {
@@ -419,7 +531,7 @@ pub fn main(app: AndroidApp) {
         // Lo que llega del sistema: importados, «Abrir con», «Compartir», cuadro de texto o búsqueda.
         // Evitamos cruzar JNI en cada evento táctil/lápiz (240 Hz): se consulta
         // al volver a primer plano, al importar, o como mucho cada 250 ms (100 ms si hay diálogo abierto).
-        let dialog_open = screen.is_editing_text() || screen.is_searching_input() || screen.is_creating_folder();
+        let dialog_open = screen.is_editing_text() || screen.is_searching_input() || screen.is_creating_folder() || screen.is_asking_password() || screen.is_searching_library_input() || screen.is_asking_pin();
         let jni_interval = if dialog_open {
             Duration::from_millis(100)
         } else {
@@ -445,12 +557,40 @@ pub fn main(app: AndroidApp) {
                 redraw = true;
             }
             if let Some(sr) = platform.take_search() {
-                if screen.finish_search_input(sr) {
+                // El mismo diálogo nativo sirve para buscar en el PDF o en la
+                // biblioteca: solo uno puede estar pendiente a la vez.
+                let consumed = if screen.is_searching_library_input() {
+                    screen.finish_library_search_input(sr)
+                } else {
+                    screen.finish_search_input(sr)
+                };
+                if consumed {
                     redraw = true;
                 }
             }
             if let Some(fr) = platform.take_folder() {
                 if screen.finish_folder_input(fr) {
+                    redraw = true;
+                }
+            }
+            if let Some(pr) = platform.take_password() {
+                if screen.finish_password_input(pr, make_notify()) {
+                    redraw = true;
+                }
+            }
+            if let Some(pinr) = platform.take_pin() {
+                if let Some(title) = screen.finish_pin_input(pinr) {
+                    check_jni = true;
+                    if let Err(e) = platform.ask_pin(&title) {
+                        screen.cancel_pin_input();
+                        screen.set_message(e);
+                    }
+                }
+                redraw = true;
+            }
+            if screen.is_ocr_busy() {
+                if let Some(ocrr) = platform.take_ocr() {
+                    screen.finish_ocr(ocrr);
                     redraw = true;
                 }
             }
@@ -496,7 +636,7 @@ pub fn main(app: AndroidApp) {
                     present(win, &buf, w, h, screen.last_dirty_rect());
                 }
             }
-            let dialog_open = screen.is_editing_text() || screen.is_searching_input() || screen.is_creating_folder();
+            let dialog_open = screen.is_editing_text() || screen.is_searching_input() || screen.is_creating_folder() || screen.is_asking_password() || screen.is_searching_library_input() || screen.is_asking_pin();
             if busy || dialog_open {
                 let soon = Instant::now() + Duration::from_millis(if dialog_open { 120 } else { 300 });
                 next = Some(next.map_or(soon, |t| t.min(soon)));
