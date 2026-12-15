@@ -207,6 +207,18 @@ public class MainActivity extends NativeActivity {
         return bottomInsetPx;
     }
 
+    /**
+     * Densidad real de pantalla (px físicos por dp), según {@code DisplayMetrics}.
+     * Se usa como fuente de verdad desde el lado nativo (NDK) porque
+     * {@code AConfiguration_getDensity()} puede devolver un valor incorrecto
+     * o ausente en algunos fabricantes (visto en MIUI/HyperOS), lo que
+     * desajusta toda la interfaz dibujada a mano (textos e iconos quedan
+     * superpuestos porque la escala no coincide con los píxeles reales).
+     */
+    public float displayDensity() {
+        return getResources().getDisplayMetrics().density;
+    }
+
     /** Abre un cuadro nativo con el teclado de la tablet para crear o editar una caja de texto. */
     public void editarTexto(final String inicial, final boolean permitirBorrar) {
         synchronized (this) {

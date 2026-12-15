@@ -120,6 +120,15 @@ impl Platform for AndroidPlatform {
         (top.max(0), bottom.max(0))
     }
 
+    fn display_density(&mut self) -> Option<f64> {
+        let d = self.call(|env, a| env.call_method(a, "displayDensity", "()F", &[])?.f()).ok()?;
+        if d.is_finite() && d > 0.0 {
+            Some(d as f64)
+        } else {
+            None
+        }
+    }
+
     fn edit_text(&mut self, initial: &str, allow_delete: bool) -> Result<(), String> {
         let initial = initial.to_string();
         self.call(|env, a| {
@@ -304,7 +313,7 @@ use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
 use crate::{Action, Desktop, Screen};
 
 pub fn main(app: AndroidApp) {
-    let density = |app: &AndroidApp| app.config().density().map(|d| d as f64 / 160.0).unwrap_or(2.0);
+    let density_fallback = |app: &AndroidApp| app.config().density().map(|d| d as f64 / 160.0).unwrap_or(2.0);
     let mut platform: Box<dyn Platform> = match AndroidPlatform::new(&app) {
         Some(p) => {
             if let Some(lang) = p.system_lang() {
@@ -314,7 +323,14 @@ pub fn main(app: AndroidApp) {
         }
         None => Box::new(Desktop),
     };
-    let mut screen = Screen::new(density(&app));
+    // `AConfiguration_getDensity()` (NDK) puede devolver un bucket mal
+    // redondeado o ausente en algunos fabricantes (visto en MIUI/HyperOS en
+    // ciertos modelos), lo que desajusta toda la interfaz dibujada a mano:
+    // textos e iconos terminan superpuestos porque la escala no coincide con
+    // los píxeles reales de la pantalla. `DisplayMetrics.density` de Java es
+    // la fuente fiable, así que se prefiere siempre que esté disponible.
+    let initial_density = platform.display_density().unwrap_or_else(|| density_fallback(&app));
+    let mut screen = Screen::new(initial_density);
     if let Some(d) = app.internal_data_path() {
         screen.set_library(d.join("biblioteca"));
     }
@@ -361,7 +377,8 @@ pub fn main(app: AndroidApp) {
                     screen.invalidate_frame();
                 }
                 MainEvent::ConfigChanged { .. } => {
-                    screen.set_scale(density(&app));
+                    let d = platform.display_density().unwrap_or_else(|| density_fallback(&app));
+                    screen.set_scale(d);
                     redraw = true;
                     check_jni = true;
                 }
@@ -602,7 +619,7 @@ pub fn main(app: AndroidApp) {
                 screen.invalidate_frame();
                 redraw = true;
             }
-            let scale = density(&app);
+            let scale = platform.display_density().unwrap_or_else(|| density_fallback(&app));
             let cr = app.content_rect();
             let (j_top, j_bottom) = platform.insets();
             let raw_top = j_top.max(cr.top.max(0));

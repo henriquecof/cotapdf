@@ -141,6 +141,16 @@ pub trait Platform {
     fn insets(&mut self) -> (i32, i32) {
         (0, 0)
     }
+    /// Densidad de pantalla real (`DisplayMetrics.density` de Java), si el
+    /// sistema la expone de forma fiable. En algunos fabricantes (p. ej. MIUI/
+    /// HyperOS en ciertos modelos) `AConfiguration_getDensity()` del lado NDK
+    /// devuelve un bucket incorrecto o ausente, lo que desajusta toda la
+    /// interfaz (textos e iconos se superponen porque la escala no encaja con
+    /// los píxeles reales). Java siempre tiene el valor correcto, así que se
+    /// usa como fuente preferida cuando está disponible.
+    fn display_density(&mut self) -> Option<f64> {
+        None
+    }
     /// Abre un cuadro nativo con teclado para escribir o editar una caja de texto.
     fn edit_text(&mut self, _initial: &str, _allow_delete: bool) -> Result<(), String> {
         Err("El editor de cajas de texto con teclado nativo está disponible en Android".into())
