@@ -704,11 +704,17 @@ fn present(win: &NativeWindow, buf: &[u32], w: usize, h: usize, dirty: Option<[i
 }
 
 #[allow(clippy::too_many_arguments)]
-fn send(screen: &mut Screen, actions: &mut Vec<Action>, redraw: &mut bool, id: i32, tool: ToolType, button: bool, phase: TouchPhase, x: f32, y: f32) {
+fn send(screen: &mut Screen, actions: &mut Vec<Action>, redraw: &mut bool, id: i32, tool: ToolType, single_pointer: bool, button: bool, phase: TouchPhase, x: f32, y: f32) {
     let (x, y) = (x as f64, y as f64);
     let (a, r) = match tool {
         ToolType::Stylus => screen.pen(phase, x, y, button),
         ToolType::Eraser => screen.pen(phase, x, y, true),
+        // `Unknown` solo se trata como lápiz cuando es el único contacto en
+        // pantalla: así las tablets que mal-reportan el lápiz real como
+        // `Unknown` (ver comentario en `input()`) quedan arregladas sin
+        // romper el pellizco a dos dedos en equipos donde, por lo que sea,
+        // también lo hacen con los dedos.
+        ToolType::Unknown if single_pointer => screen.pen(phase, x, y, button),
         _ => screen.touch(id as u64, phase, x, y),
     };
     if let Some(a) = a {
@@ -724,19 +730,31 @@ fn input(ev: &InputEvent, screen: &mut Screen, actions: &mut Vec<Action>, redraw
         InputEvent::MotionEvent(m) => {
             // Con el botón del S Pen apretado, el lápiz borra.
             let button = m.button_state().stylus_primary();
-            let is_pen = |t: ToolType| matches!(t, ToolType::Stylus | ToolType::Eraser);
+            // Algunas tablets (sobre todo con lápices de terceros o drivers
+            // imperfectos) no reportan `ToolType::Stylus` para el lápiz real:
+            // mandan `ToolType::Unknown`. Un dedo normal SIEMPRE llega como
+            // `ToolType::Finger` en Android, así que tratar `Unknown` como
+            // lápiz es seguro y arregla "el lápiz no dibuja nada al
+            // principio" en esos equipos (antes cualquier tool_type que no
+            // fuera Stylus/Eraser caía en touch(), que sin el interruptor
+            // "el dedo dibuja" no pinta nada con Lápiz/Marcador/Goma).
+            // OJO: `ToolType::Palm` se deja afuera a propósito — Android lo
+            // usa para marcar un contacto como rechazo de palma, tratarlo
+            // como lápiz pintaría justo lo que se quiere ignorar.
+            let is_pen = |t: ToolType| matches!(t, ToolType::Stylus | ToolType::Eraser | ToolType::Unknown);
+            let single = m.pointer_count() <= 1;
             match m.action() {
                 MotionAction::Down | MotionAction::PointerDown => {
                     let p = m.pointer_at_index(m.pointer_index());
-                    send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Started, p.x(), p.y());
+                    send(screen, actions, redraw, p.pointer_id(), p.tool_type(), single, button, TouchPhase::Started, p.x(), p.y());
                 }
                 MotionAction::Up | MotionAction::PointerUp => {
                     let p = m.pointer_at_index(m.pointer_index());
-                    send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Ended, p.x(), p.y());
+                    send(screen, actions, redraw, p.pointer_id(), p.tool_type(), single, button, TouchPhase::Ended, p.x(), p.y());
                 }
                 MotionAction::Cancel => {
                     for p in m.pointers() {
-                        send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Cancelled, p.x(), p.y());
+                        send(screen, actions, redraw, p.pointer_id(), p.tool_type(), single, button, TouchPhase::Cancelled, p.x(), p.y());
                     }
                 }
                 MotionAction::Move => {
@@ -745,10 +763,10 @@ fn input(ev: &InputEvent, screen: &mut Screen, actions: &mut Vec<Action>, redraw
                         // usan todos (trazo suave).
                         if is_pen(p.tool_type()) {
                             for hp in p.history() {
-                                send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Moved, hp.x(), hp.y());
+                                send(screen, actions, redraw, p.pointer_id(), p.tool_type(), single, button, TouchPhase::Moved, hp.x(), hp.y());
                             }
                         }
-                        send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Moved, p.x(), p.y());
+                        send(screen, actions, redraw, p.pointer_id(), p.tool_type(), single, button, TouchPhase::Moved, p.x(), p.y());
                     }
                 }
                 MotionAction::HoverEnter | MotionAction::HoverMove => {
