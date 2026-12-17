@@ -7162,6 +7162,17 @@ impl Screen {
                     }
                     return (None, true);
                 }
+                // El interruptor "el dedo dibuja" (ver `touch()` más arriba) ahora
+                // también manda sobre el lápiz real para Lápiz/Marcador/Goma: el
+                // usuario pidió explícitamente que escribir -con dedo o con
+                // lápiz- solo sea posible con ese interruptor encendido (antes el
+                // lápiz siempre escribía sin importar el interruptor). Cover/Shape
+                // siguen funcionando siempre, igual que con el dedo.
+                if !self.finger_draw && matches!(tool, Ink::Pen | Ink::Highlighter | Ink::Eraser) {
+                    self.stroke = None;
+                    self.eraser_pos = None;
+                    return (None, false);
+                }
                 self.stroke = Some((tool, vec![(x, y - top)]));
                 if tool == Ink::Eraser {
                     self.eraser_pos = Some((x, y));
@@ -8796,6 +8807,10 @@ mod tests {
         s.paint(&mut buf, w, h);
         let top = s.bar_height();
         let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+        // La prueba usa el lápiz de verdad; desde que "escribir" (dedo o
+        // lápiz) depende del interruptor, hay que encenderlo para probar
+        // bolígrafo/subrayador/goma igual que antes.
+        s.finger_draw = true;
 
         // Bolígrafo con color HEX personalizado y grosor personalizado.
         assert!(s.set_active_hex("#FF6B00"));
@@ -9538,7 +9553,7 @@ mod tests {
             s.set_library(dir.clone());
             s.open(&pdf_path, Box::new(|| {}));
             s.paint(&mut buf, w, h);
-
+            s.finger_draw = true; // la prueba dibuja con el lápiz real.
             // Personalizar color HEX y grosor del bolígrafo y del borrador.
             assert!(s.set_active_hex("#FF6B00"));
             s.set_active_width(6.4);
@@ -10114,6 +10129,7 @@ mod tests {
             s.set_library(dir.clone());
             s.open(&pdf_path, Box::new(|| {}));
             s.paint(&mut buf, w, h);
+            s.finger_draw = true; // la prueba dibuja con el lápiz real.
 
             let top = s.bar_height();
             // Trazo 1 -> lanzar autoguardado en segundo plano.
@@ -10178,6 +10194,7 @@ mod tests {
 
         let top = s.bar_height();
         let y = top + 360.0;
+        s.finger_draw = true; // la prueba dibuja con el lápiz real.
 
         // 1. Bolígrafo: Started pinta fotograma completo; Moved usa camino rápido O(1) con caja sucia pequeña.
         s.set_ink(Ink::Pen);
